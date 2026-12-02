@@ -71,20 +71,19 @@ jobs:
           set -euo pipefail
           if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
           for target in \
-            natives-linux-x64-baseline \
-            natives-linux-x64-modern \
-            natives-linux-musl-x64-baseline \
-            natives-win32-x64-baseline; do
+            natives-linux-x64 \
+            natives-linux-musl-x64 \
+            natives-win32-x64; do
             bazelisk --bazelrc="$OMP_BAZEL_RC" build "//:$target"
           done
       - name: Upload linux-x64 native addon artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: natives-linux-x64
-          path: bazel-bin/natives-linux-x64-*/*.node
+          path: bazel-bin/natives-linux-x64/*.node
           if-no-files-found: error
           retention-days: 7
-      # Everything except the linux-x64 pair, which ships as its own
+      # Everything except the linux-x64 addon, which ships as its own
       # small `natives-linux-x64` artifact.
       - name: Upload remaining native addon artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -92,7 +91,7 @@ jobs:
           name: native-addons
           path: |
             bazel-bin/natives-*/*.node
-            !bazel-bin/natives-linux-x64-*/*.node
+            !bazel-bin/natives-linux-x64/*.node
           if-no-files-found: error
           retention-days: 7
 
@@ -115,7 +114,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/native-artifacts
         with:
-          targets: linux-x64-baseline linux-x64-modern
+          targets: linux-x64
       - name: Build release binary
         env:
           RELEASE_TARGETS: linux-x64
@@ -150,7 +149,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/native-artifacts
         with:
-          targets: linux-musl-x64-baseline
+          targets: linux-musl-x64
       - name: Build release binary
         env:
           RELEASE_TARGETS: linux-musl-x64
@@ -189,7 +188,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/native-artifacts
         with:
-          targets: win32-x64-baseline
+          targets: win32-x64
       - name: Build release binary
         env:
           RELEASE_TARGETS: win32-x64
