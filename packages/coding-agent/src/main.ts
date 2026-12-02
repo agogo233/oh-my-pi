@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
@@ -17,7 +17,7 @@ import {
 	setProjectDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
-import { $env, isBunTestRuntime, isCompiledBinary, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { $env, isBunTestRuntime, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { fuzzyFilter } from "./utils/fuzzy";
@@ -39,11 +39,7 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
-import type * as BuildService from "./cli/build-service";
-import type * as AutoUpdate from "./cli/auto-update";
-import type * as UpdateCli from "./cli/update-cli";
 import { applyStartupCwd } from "./cli/startup-cwd";
-import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
@@ -70,12 +66,7 @@ import { serviceTierSettingToTier } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
-import {
-	clearPluginRootsAndCaches,
-	injectPluginDirRoots,
-	preloadPluginRoots,
-	resolveActiveProjectRegistryPath,
-} from "./discovery/helpers";
+import { clearPluginRootsAndCaches, injectPluginDirRoots, preloadPluginRoots } from "./discovery/helpers";
 import { injectOmpExtensionCliRoots } from "./discovery/omp-extension-roots";
 import { aggregateExtensionFlags } from "./extensibility/extensions/flags";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
@@ -85,10 +76,6 @@ import {
 	resolveTrustedExtensionPaths,
 } from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
-import {
-	scheduleMarketplaceAutoUpdate,
-	type MarketplaceAutoUpdateOptions,
-} from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
@@ -140,8 +127,6 @@ import {
 	resolvePromptInput,
 } from "./system-prompt";
 import type { RestoreOutcome } from "./task/restore";
-import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
-import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
@@ -166,11 +151,9 @@ import {
 	cfgColorBlindMode,
 	cfgComposerShape,
 	cfgImagesAutoResize,
-	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgStartupChangelogMode,
-	cfgStartupCheckUpdate,
 	cfgStartupModelScopeNotice,
 	cfgStartupQuiet,
 	cfgStartupSetupWizard,
@@ -185,8 +168,6 @@ import {
 	cfgTuiVimMode,
 	cfgTuiMaxFps,
 	cfgTuiMotion,
-	cfgUpdateAuto,
-	cfgUpdateChannel,
 } from "./modes/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -285,29 +266,6 @@ function unknownErrorMessage(error: unknown): string {
 
 function isRpcMode(mode: Args["mode"]): mode is "rpc" | "rpc-ui" {
 	return mode === "rpc" || mode === "rpc-ui";
-}
-
-async function checkForNewVersion(currentVersion: string): Promise<string | undefined> {
-	if (!cfgStartupCheckUpdate.get(settings) && !cfgUpdateAuto.get(settings)) {
-		return;
-	}
-	try {
-		// Checkouts update through git and a manager (Tern) updates its own omp.
-		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
-		const channel = cfgUpdateChannel.get(settings);
-		// Naming the running version lets the build service prepare the patch `omp update` will use.
-		let version: string;
-		if (isCompiledBinary()) {
-			const { fetchBuild } = require("./cli/build-service") as typeof BuildService;
-			({ version } = await fetchBuild({ channel }, { timeoutMs: 5_000, fromVersion: currentVersion }));
-		} else {
-			const { getLatestRelease } = require("./cli/update-cli") as typeof UpdateCli;
-			({ version } = await getLatestRelease({ timeoutMs: 5_000, channel }));
-		}
-		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 // Protocol hosts pin OMP's neutral `protocolDefault`s instead of the user's interactive preferences,
@@ -677,7 +635,6 @@ async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
 	notifs: (InteractiveModeNotify | null)[],
-	versionCheckPromise: Promise<string | undefined>,
 	initialMessages: string[],
 	setExtensionUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
 	lspServers: LspStartupServerInfo[] | undefined,
@@ -791,24 +748,9 @@ async function runInteractiveMode(
 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
 		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
 
-		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
 		await logger.time("InteractiveMode.renderInitialMessages", () =>
 			mode.renderInitialMessages({ preserveExistingChat: true }),
 		);
-		const notifyNewVersion = (newVersion: string): void => {
-			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
-		};
-		if (cfgUpdateAuto.get(settings)) {
-			const { runAutoUpdate } = require("./cli/auto-update") as typeof AutoUpdate;
-			void runAutoUpdate(checkedVersionPromise, {
-				show: update => mode.showVersionUpdate(update),
-				notify: notifyNewVersion,
-			});
-		} else {
-			checkedVersionPromise.then(newVersion => {
-				if (newVersion) notifyNewVersion(newVersion);
-			});
-		}
 
 		const advisorConfigWarnings = session.getAdvisorConfigWarnings();
 		if (advisorConfigWarnings.length > 0) {
@@ -2094,7 +2036,6 @@ export async function runRootCommand(
 		}
 		await pluginPreloadPromise;
 
-		let startupTelemetry: CreateAgentSessionOptions["telemetry"];
 		let startupTopLevelExtensions: CreateAgentSessionOptions["topLevelExtensions"];
 		// SQLite runs on OFD locks; without them reading a live store in-process can corrupt it (#15586).
 		if (process.platform === "linux" && !ensureSqliteLockShim()) {
@@ -2124,32 +2065,11 @@ export async function runRootCommand(
 				autoTitle: isInteractive,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
-				telemetry: startupTelemetry,
 				topLevelExtensions: startupTopLevelExtensions,
 				onPrewalkWarning: startupWarning,
 			});
 		};
 		let sessionOptions = await buildStartupSessionOptions(sessionManager);
-		const marketplaceAutoUpdateOptions: MarketplaceAutoUpdateOptions = {
-			autoUpdate: cfgMarketplaceAutoUpdate.get(settingsInstance),
-			resolveActiveProjectRegistryPath,
-			clearPluginRootsCache: clearPluginRootsAndCaches,
-		};
-
-		// OTEL: register global OTLP exporters when configured and turn on the agent loop's telemetry hooks.
-		await logger.time(
-			"initTelemetryExport",
-			initTelemetryExport,
-			cfgTelemetryOtlpExportEnabled.get(settingsInstance),
-		);
-		if (isTelemetryExportEnabled()) {
-			// A model without a known rate card reports an unavailable cost instead of $0.
-			sessionOptions.telemetry = createTelemetryExportConfig(sessionOptions.telemetry, (providerId, modelId) => {
-				const model = modelRegistry.find(providerId, modelId);
-				return model !== undefined && getModelPricingStatus(model) !== "unknown";
-			});
-			startupTelemetry = sessionOptions.telemetry;
-		}
 
 		let apiKeyProvider = sessionOptions.model?.provider;
 		if (parsedArgs.apiKey) {
@@ -2208,7 +2128,6 @@ export async function runRootCommand(
 				createSession,
 			});
 			const runAcpMode = deps.runAcpMode ?? (await import("./modes/acp/acp-mode")).runAcpMode;
-			scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
@@ -2410,7 +2329,6 @@ export async function runRootCommand(
 			throw error;
 		}
 		recordSessionActivation(session.sessionManager);
-		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to
 		// this top-level session that rebuilds it from its JSONL. Not in ACP: one global factory cannot serve
@@ -2563,7 +2481,6 @@ export async function runRootCommand(
 				input: rpcInput,
 			});
 		} else if (isInteractive) {
-			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
 			// Routed through the TUI: the startup capture owns the terminal, and the first paint would wipe stdout.
 			notifs.push(
 				buildModelScopeNotification(
@@ -2586,7 +2503,6 @@ export async function runRootCommand(
 					session,
 					VERSION,
 					notifs,
-					versionCheckPromise,
 					initialArgs.messages,
 					setToolUIContext,
 					lspServers,

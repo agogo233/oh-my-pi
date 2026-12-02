@@ -1,15 +1,13 @@
 /**
- * Background self-update (`update.auto`). An interactive launch whose check finds
- * a newer release spawns a detached worker (`__omp_worker_auto_update`) that installs
- * it exactly as `omp update` would, while the launch mirrors progress next to the
- * welcome banner's version. The worker outlives the session, so quitting mid-download
+ * Background self-update worker (`__omp_worker_auto_update`). Installs the newest
+ * release exactly as `omp update` would, mirroring progress into a status file and
+ * recording the outcome. The worker outlives the session, so quitting mid-download
  * never strands a half-run package manager.
  *
- * One status file (`~/.omp/update/auto-update.json`) connects them. Only the worker
+ * One status file (`~/.omp/update/auto-update.json`) connects attempts. Only the worker
  * holding its lock writes it and the OS drops the lock on exit, so "lock held" means a
- * worker is running: launches follow it instead of starting another. A finished attempt
- * at a version holds off the next for {@link RETRY_AFTER_MS}; a failed one falls back to
- * the startup notice. Running sessions keep their files: binary installs rename the
+ * worker is running. A finished attempt at a version holds off the next for
+ * {@link RETRY_AFTER_MS}. Running sessions keep their files: binary installs rename the
  * running `omp.exe` aside and natives load from per-version copies under `~/.omp/natives/`.
  */
 import * as fs from "node:fs/promises";
@@ -26,24 +24,16 @@ import {
 	tryAcquireFileLock,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
-import type { Subprocess } from "bun";
-import { spawnDetached } from "../subprocess/detached";
-import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import {
-	canSelfUpdate,
 	runUpdateCommand,
 	syncRelayAfterVerifiedUpdate,
 	type UpdateOutcome,
 	type UpdateProgress,
 	verifyInstalledVersion,
 } from "./update-cli";
-import { AUTO_UPDATE_WORKER_ARG } from "./worker-selectors";
 
 /** Env var carrying the version the spawning launch's check offered. */
 const TARGET_ENV = "OMP_AUTO_UPDATE_TARGET";
-
-/** How often a launch re-reads the status file while a worker runs. */
-const POLL_MS = 250;
 
 /** Least time between two progress writes in the same phase. */
 const PROGRESS_WRITE_MS = 200;
@@ -85,14 +75,6 @@ export interface AutoUpdateState {
 
 /** A status write: everything but the stamp and the target, which the writer adds. */
 type StateUpdate = Omit<AutoUpdateState, "at" | "target">;
-
-/** Where {@link runAutoUpdate} reports. */
-export interface AutoUpdateSinks {
-	/** Show, or with `null` clear, the indicator after the welcome banner's version. */
-	show(update: VersionUpdate | null): void;
-	/** Fall back to the startup notice that tells the user to run `omp update`. */
-	notify(version: string): void;
-}
 
 function statePath(): string {
 	return path.join(getUpdateStateDir(), "auto-update.json");
@@ -169,101 +151,6 @@ export function describeAutoUpdate(state: AutoUpdateState): VersionUpdate | null
 export function shouldStartWorker(last: AutoUpdateState | undefined, target: string, now = Date.now()): boolean {
 	if (last?.target !== target) return true;
 	return now - last.at >= RETRY_AFTER_MS;
-}
-
-/**
- * Launch side of auto-update. Follows a worker another launch already runs;
- * otherwise, once `check` resolves to a newer version, starts a worker, unless
- * a recent attempt at that version finished: then it shows that attempt's
- * install as ready, or after a failure the startup notice. Where omp cannot
- * update itself (Tern, Nix, a source checkout) the check only feeds the notice.
- * Resolves when the worker ends or nothing needs doing; never throws.
- */
-export async function runAutoUpdate(check: Promise<string | undefined>, sinks: AutoUpdateSinks): Promise<void> {
-	try {
-		if (!(await canSelfUpdate())) {
-			const version = await check;
-			if (version) sinks.notify(version);
-			return;
-		}
-		const file = statePath();
-		if (isFileLockHeld(file)) return await follow(file, sinks);
-		const target = await check;
-		// Another launch may have started a worker while this one was checking.
-		if (isFileLockHeld(file)) return await follow(file, sinks);
-		if (!target) return;
-		const last = await readState(file);
-		if (last && !shouldStartWorker(last, target)) {
-			const shown = describeAutoUpdate(last);
-			if (shown?.phase === "ready") sinks.show(shown);
-			else if (last.phase !== "current") sinks.notify(target);
-			return;
-		}
-		await fs.mkdir(path.dirname(file), { recursive: true });
-		const { cmd, cwd } = resolveWorkerSpawnCmd(AUTO_UPDATE_WORKER_ARG);
-		// Appending: a worker that loses the start race to a live one must not clobber its log.
-		const { proc } = spawnDetached(cmd, cwd, workerEnvFromParent({ [TARGET_ENV]: target }), logPath(), {
-			append: true,
-		});
-		await follow(file, sinks, { target, worker: proc });
-	} catch (err) {
-		logger.warn("auto-update: stopped", { error: err instanceof Error ? err.message : String(err) });
-	}
-}
-
-/**
- * Mirror the running worker's status into `sinks` until its lock is free (and
- * the worker this launch spawned, if any, has exited), then show how the run
- * ended. A run that ended without a final status (killed, crashed) shows as
- * failed; a failure also gets the startup notice, since the banner may have
- * scrolled into history or be hidden (`startup.quiet`). `spawned` is the worker
- * this launch started, with the version its check offered.
- */
-async function follow(
-	file: string,
-	sinks: AutoUpdateSinks,
-	spawned?: { target: string; worker: Subprocess },
-): Promise<void> {
-	const since = Date.now();
-	let exited = spawned === undefined;
-	void spawned?.worker.exited.then(() => {
-		exited = true;
-	});
-	let live = false;
-	let shown: string | undefined;
-	const show = (update: VersionUpdate | null): void => {
-		const key = JSON.stringify(update);
-		if (key === shown) return;
-		shown = key;
-		sinks.show(update);
-	};
-	if (spawned) show({ phase: "updating", version: spawned.target });
-	// The worker stops itself at its deadline; the margin covers its final write.
-	while (Date.now() - since < WORKER_DEADLINE_MS + 60_000) {
-		const held = isFileLockHeld(file);
-		// Free lock and no spawned worker still starting up: the run is over.
-		if (!held && exited) break;
-		const state = held ? await readState(file) : undefined;
-		// Under a held lock a final status is either the previous run's (the
-		// worker has not written yet) or this run's just before release.
-		if (state && !PHASE_IS_FINAL[state.phase]) {
-			live = true;
-			show(describeAutoUpdate(state));
-		}
-		await Bun.sleep(POLL_MS);
-	}
-	const final = await readState(file);
-	let outcome: VersionUpdate | null;
-	if (final && PHASE_IS_FINAL[final.phase] && (live || final.at >= since)) {
-		outcome = describeAutoUpdate(final);
-	} else if (live || spawned) {
-		const version = final?.version ?? final?.target ?? spawned?.target;
-		outcome = version === undefined ? null : { phase: "failed", version };
-	} else {
-		return;
-	}
-	show(outcome);
-	if (outcome?.phase === "failed") sinks.notify(outcome.version);
 }
 
 /** The final status for `outcome`; an install counts once the PATH launcher reports a version newer than this build. */

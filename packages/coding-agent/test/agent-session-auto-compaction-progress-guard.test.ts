@@ -15,7 +15,6 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { INCOMPLETE_RECOVERY_MAX_RETRIES } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
-import * as telemetryExport from "../src/telemetry-export";
 
 import {
 	cfgCompactionAsyncEnabled,
@@ -736,7 +735,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(branchHasAssistant("length")).toBe(false);
 
 		// The durable branch marker, not the discarded physical leaf, selects the branch after restart.
-		vi.spyOn(telemetryExport, "flushTelemetryExport").mockResolvedValue();
 		expect(await runPrintMode(session, { mode: "json", initialMessage: "continue" })).toBe(1);
 		const reloaded = await SessionManager.open(sessionFile, sessionDir);
 		expect(

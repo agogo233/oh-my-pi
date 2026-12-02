@@ -10,7 +10,6 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
-import * as telemetryExport from "../src/telemetry-export";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const message = (overrides: Partial<AssistantMessage>): AssistantMessage => ({
@@ -62,7 +61,6 @@ describe("Print-mode exit status", () => {
 	let stdout: string[];
 
 	beforeEach(() => {
-		vi.spyOn(telemetryExport, "flushTelemetryExport").mockResolvedValue();
 		stderr = [];
 		stdout = [];
 		vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {

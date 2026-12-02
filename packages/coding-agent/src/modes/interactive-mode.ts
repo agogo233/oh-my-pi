@@ -219,7 +219,6 @@ import {
 	VibeSessionRegistry,
 } from "../vibe/runtime";
 
-import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
 	type PlanReviewAnnotationState,
@@ -6803,15 +6802,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	applyPendingWorkingMessage(): void {
 		this.#working.applyPending();
-	}
-
-	showNewVersionNotification(newVersion: string): void {
-		this.#uiHelpers.showNewVersionNotification(newVersion);
-	}
-
-	/** Show (or with `null`, clear) background auto-update progress after the welcome banner's version. */
-	showVersionUpdate(update: VersionUpdate | null): void {
-		this.#frame.welcome.update.set(update);
 	}
 
 	/** Add this launch's release notes below the welcome header (nothing when quiet or hidden). */

@@ -1,7 +1,6 @@
 import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
-import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
@@ -11,12 +10,9 @@ import { isAdvisorCard } from "../../session/queued-messages";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
-import {
-	type PredictionOutcome,
-	recordPredictionRequest,
-	recordPredictionResolved,
-	recordPredictionShown,
-} from "./composer-prediction-telemetry";
+
+/** How a prediction request settled. */
+type PredictionOutcome = "offered" | "skipped" | "stale" | "cancelled" | "timeout" | "error";
 
 /** Reply the prediction prompt asks for when the model has no confident guess. */
 const SKIP_REPLY = "NO_PREDICTION";
@@ -65,7 +61,7 @@ interface PredictionSource {
 	/** Session file and entry the request branched from; its usage is recorded there. */
 	sessionId: string;
 	leafId: string | null;
-	/** `provider/model` serving the request, for metrics. */
+	/** `provider/model` serving the request. */
 	model: string;
 }
 
@@ -154,17 +150,14 @@ function parseReply(reply: string, alternatives: boolean): string[] | undefined 
 export class ComposerPredictionController {
 	readonly #ctx: PredictionContext;
 	readonly #deadlineMs: number;
-	/** Metrics sink; the global provider when unset. */
-	readonly #meterProvider: MeterProvider | undefined;
 	#abort: AbortController | undefined;
 	/** Reactive: the composer's ghost reads {@link choices}, so offering or retiring repaints it. */
 	readonly #prediction = signal<Prediction | undefined>(undefined);
 	#restoredBranch: { entryId: string; leafId: string | null; current: boolean } | undefined;
 
-	constructor(ctx: PredictionContext, options: { deadlineMs?: number; meterProvider?: MeterProvider } = {}) {
+	constructor(ctx: PredictionContext, options: { deadlineMs?: number } = {}) {
 		this.#ctx = ctx;
 		this.#deadlineMs = options.deadlineMs ?? PREDICTION_DEADLINE_MS;
-		this.#meterProvider = options.meterProvider;
 	}
 
 	/** The prediction's alternatives for the conversation as it stands now, most likely first, if one is ready. */
@@ -268,12 +261,11 @@ export class ComposerPredictionController {
 		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
 	}
 
-	/** The composer painted the current prediction; its first painted frame counts it as shown. */
+	/** The composer painted the current prediction; records the first-paint timestamp. */
 	shown(): void {
 		const prediction = this.#prediction.peek();
 		if (!prediction || prediction.shownAt !== undefined || !this.#isCurrent(prediction.source)) return;
 		prediction.shownAt = performance.now();
-		recordPredictionShown(prediction.source.model, prediction.choices.length, this.#meterProvider);
 	}
 
 	/** The user inserted the alternative at `rank` (Tab or Right); the last insert before retirement counts. */
@@ -294,36 +286,12 @@ export class ComposerPredictionController {
 		const prediction = this.#prediction.peek();
 		this.#restoredBranch = undefined;
 		if (!prediction) return;
-		// Resolved on retirement, so an accepted prediction counts the alternative the user kept.
-		const { source, choices, shownAt, rank, acceptDelayMs } = prediction;
-		if (rank === undefined) {
-			// Only a prediction the user saw can have been ignored.
-			if (shownAt !== undefined) {
-				recordPredictionResolved(
-					{ result: "ignored" },
-					source.model,
-					choices.length,
-					performance.now() - shownAt,
-					this.#meterProvider,
-				);
-			}
-		} else if (acceptDelayMs !== undefined) {
-			recordPredictionResolved(
-				{ result: "accepted", rank },
-				source.model,
-				choices.length,
-				acceptDelayMs,
-				this.#meterProvider,
-			);
-		}
 		this.#prediction.set(undefined);
 	}
 
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
-		const startedAt = performance.now();
 		const deadline = AbortSignal.timeout(this.#deadlineMs);
 		let outcome: PredictionOutcome = "error";
-		let offered: number | undefined;
 		let offeredReply: string | undefined;
 		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
 		// offered. Attempts that did not finish are journaled as they arrive.
@@ -353,7 +321,6 @@ export class ComposerPredictionController {
 			}
 			outcome = this.#offer(source, abort, choices);
 			if (outcome === "offered") {
-				offered = choices?.length;
 				offeredReply = replyText;
 			}
 		} catch (error) {
@@ -363,7 +330,6 @@ export class ComposerPredictionController {
 			if (this.#abort === abort) this.#abort = undefined;
 			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
-		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
 
 	/** Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled. */
@@ -371,7 +337,7 @@ export class ComposerPredictionController {
 		if (this.#abort !== abort) return "cancelled";
 		if (!this.#isCurrent(source)) return "stale";
 		if (!choices) return "skipped";
-		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
+		// The shown timestamp is set by `shown()` on the first paint, not here.
 		this.#prediction.set({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
 		return "offered";
 	}

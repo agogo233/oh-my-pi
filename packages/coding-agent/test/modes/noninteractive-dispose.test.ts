@@ -6,7 +6,6 @@ import { Settings } from "../../src/config/settings";
 import { runPrintMode } from "../../src/modes/print-mode";
 import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
-import * as telemetryExport from "../../src/telemetry-export";
 
 function session(message: AssistantMessage, overrides: Partial<AgentSession>) {
 	return {
@@ -54,9 +53,6 @@ describe("print mode shutdown (#11498)", () => {
 				},
 			},
 		);
-		spyOn(telemetryExport, "flushTelemetryExport").mockImplementation(async () => {
-			order.push("flush");
-		});
 		const stderrLines: string[] = [];
 		spyOn(process.stderr, "write").mockImplementation(chunk => {
 			order.push("stderr");
@@ -67,7 +63,7 @@ describe("print mode shutdown (#11498)", () => {
 
 		// "Working..." (the text-mode admission indicator) precedes the
 		// terminal error line; dispose still lands before the error stderr.
-		expect(order).toEqual(["stderr", "catchup", "flush", "dispose", "stderr"]);
+		expect(order).toEqual(["stderr", "catchup", "dispose", "stderr"]);
 		expect(stderrLines.join("")).toContain("boom");
 	});
 
